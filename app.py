@@ -6,249 +6,191 @@ import numpy as np
 import pandas as pd
 import streamlit as st
 
-st.set_page_config(page_title="Bike Count (cnt) Predictor", page_icon="🚲", layout="centered")
+st.set_page_config(page_title="Bike Count Predictor", layout="centered")
 
-DEFAULT_FEATURES = [
-    "season",
-    "yr",
-    "mnth",
-    "hr",
-    "holiday",
-    "weekday",
-    "workingday",
-    "weathersit",
-    "temp",
-    "atemp",
-    "hum",
-    "windspeed",
-    "day",
-    "dayofyear",
-    "cnt_lag_1",
-    "cnt_lag_2",
-    "cnt_lag_3",
-    "cnt_lag_24",
-    "cnt_lag_48",
-    "cnt_lag_168",
-    "cnt_roll_mean_24",
-    "cnt_roll_mean_168",
+features=[
+    "season", "holiday", "workingday", "weathersit",
+    "temp", "atemp", "hum", "windspeed", "hum_was_missing",
+    "year", "month", "day", "hour", "day_of_week",
+    "is_weekend", "is_peak_hour", "day_period",
+    "hour_sin", "hour_cos", "month_sin", "month_cos", "dow_sin", "dow_cos",
+    "is_bad_weather", "lag_1", "lag_24", "lag_168",
+    "roll_mean_3", "roll_mean_24", "roll_mean_168", "roll_std_24", "trend_1h"
 ]
 
-DEFAULT_LAG_VALUES = {
-    "cnt_lag_1": 90.0,
-    "cnt_lag_2": 89.0,
-    "cnt_lag_3": 119.0,
-    "cnt_lag_24": 36.0,
-    "cnt_lag_48": 54.0,
-    "cnt_lag_168": 22.0,
+seasons={1:"Winter", 2:"Spring", 3:"Summer", 4:"Fall"}
+weather_map={
+    1:"Clear / Partly Cloudy",
+    2:"Mist / Cloudy",
+    3:"Light Rain / Snow",
+    4:"Heavy Rain / Snow / Fog"
 }
+day_types={"Working day":(0, 1), "Holiday":(1, 0), "Weekend / Day off":(0, 0)}
 
-SEASON_LABELS = {1: "1 — Winter", 2: "2 — Spring", 3: "3 — Summer", 4: "4 — Fall"}
-WEATHER_LABELS = {
-    1: "1 — Clear / Partly Cloudy",
-    2: "2 — Mist / Cloudy",
-    3: "3 — Light Rain / Snow",
-    4: "4 — Heavy Rain / Snow / Fog",
-}
-WEEKDAY_NAMES = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"]
-
-DAY_TYPE_MAP = {
-    "Working day": (0, 1),        # (holiday, workingday)
-    "Holiday": (1, 0),
-    "Weekend / Day off": (0, 0),
-}
-
-KNOWN_BASE_FIELDS = {
-    "season",
-    "yr",
-    "mnth",
-    "hr",
-    "holiday",
-    "weekday",
-    "workingday",
-    "weathersit",
-    "temp",
-    "atemp",
-    "hum",
-    "windspeed",
-    "day",
-    "dayofyear",
-    "cnt_roll_mean_24",
-    "cnt_roll_mean_168",
-}
-
+def get_day_period(hr):
+    if 5<=hr<=11:
+        return 1
+    if 12<=hr<=16:
+        return 2
+    if 17<=hr<=20:
+        return 3
+    return 0
 
 @st.cache_resource
-def load_model_from_path(path_str: str, mtime: float):
-    # mtime refreshes the cache automatically when model.pkl is overwritten
-    with open(path_str, "rb") as f:
+def load_model(path,_):
+    with open(path, "rb") as f:
         return pickle.load(f)
 
-
 @st.cache_resource
-def load_model_from_bytes(model_bytes: bytes):
-    return pickle.loads(model_bytes)
+def load_uploaded(data):
+    return pickle.loads(data)
 
+@st.cache_data
+def load_csv(csv_path,_):
+    return pd.read_csv(csv_path)
 
-st.title("Bike Count (`cnt`) Predictor")
-st.caption("Loads your saved pickle model and predicts hourly ridership from the values you enter.")
+def get_hour_defaults(df, hr):
+    sub=df[df["hour"]==hr]
+    if sub.empty:
+        sub=df
+    num_means=sub.mean(numeric_only=True)
+    d={k:float(v) for k, v in num_means.items()}
+    for col in ["season", "weathersit", "holiday", "workingday"]:
+        d[col]=int(sub[col].mode().iloc[0])
+    return d
+
+st.title("Bike Count Predictor")
+
 
 with st.sidebar:
-    st.header("Model File")
-    uploaded_pkl = st.file_uploader("Upload `.pkl` file (optional)", type=["pkl", "pickle"])
-    model_path = st.text_input("Local model path", value="model.pkl")
+    st.header("Files")
+    uploaded=st.file_uploader("Upload model.pkl (optional)", type=["pkl", "pickle"])
+    model_path=st.text_input("Local model path", value="model.pkl")
+    csv_path=st.text_input("Defaults CSV path", value="bike_features.csv")
 
 try:
-    if uploaded_pkl is not None:
-        model = load_model_from_bytes(uploaded_pkl.getvalue())
-        loaded_label = f"Uploaded: `{uploaded_pkl.name}`"
+    if uploaded is not None:
+        model=load_uploaded(uploaded.getvalue())
     else:
-        pkl_path = Path(model_path)
-        if not pkl_path.exists():
-            st.error(
-                f"Could not find `{model_path}`. Run `model.ipynb` to save it "
-                "or upload the `.pkl` file in the sidebar."
-            )
+        p=Path(model_path)
+        if not p.exists():
+            st.error(f"Can't find {model_path}. Run model_2.ipynb first or upload it here.")
             st.stop()
-        model = load_model_from_path(str(pkl_path), pkl_path.stat().st_mtime)
-        loaded_label = f"Loaded: `{pkl_path}`"
-except Exception as exc:
-    st.error(f"Failed to load pickle model: {exc}")
+        model=load_model(str(p), p.stat().st_mtime)
+except Exception as e:
+    st.error(f"Error loading model: {e}")
     st.stop()
 
-feature_cols = list(getattr(model, "feature_names_in_", DEFAULT_FEATURES))
+try:
+    cp=Path(csv_path)
+    if not cp.exists():
+        st.error(f"Can't find {csv_path}. Place it next to app.py or update the path in the sidebar.")
+        st.stop()
+    df_csv=load_csv(str(cp), cp.stat().st_mtime)
+except Exception as e:
+    st.error(f"Error loading CSV: {e}")
+    st.stop()
 
-if "cnt_lag_-1" in feature_cols:
-    st.warning(
-        "Your loaded `model.pkl` still expects `cnt_lag_-1`. Re-run `model.ipynb` "
-        "with `lags = [1, 2, 3, 24, 48, 168]` and re-save `model.pkl`."
-    )
+model_cols=list(getattr(model, "feature_names_in_", features))
 
-lag_cols = [c for c in feature_cols if c.startswith("cnt_lag_") and c != "cnt_lag_-1"]
-if "cnt_lag_1" not in lag_cols:
-    lag_cols = ["cnt_lag_1"] + lag_cols
+st.subheader("Date & Time")
+t1, t2=st.columns(2)
+d=t1.date_input("Date", value=datetime.date(2012, 12, 31),
+                min_value=datetime.date(2011, 1, 1),
+                max_value=datetime.date(2030, 12, 31))
+hour=t2.slider("Hour (updates defaults below)", 0, 23, 8)
 
-extra_cols = [
-    c for c in feature_cols
-    if c not in KNOWN_BASE_FIELDS and not c.startswith("cnt_lag_")
-]
+defaults=get_hour_defaults(df_csv, hour)
+pair=(defaults["holiday"], defaults["workingday"])
+day_type_keys=list(day_types.keys())
+default_day_idx=list(day_types.values()).index(pair) if pair in day_types.values() else 0
 
-st.success(f"{loaded_label}  |  Type: `{type(model).__name__}`  |  Features: **{len(feature_cols)}**")
+with st.form("predict_form"):
+    st.subheader("Calendar & Weather")
+    c1, c2, c3=st.columns(3)
+    season=c1.selectbox("Season", [1, 2, 3, 4], index=defaults["season"]-1,
+                        format_func=lambda x:seasons[x], key=f"season_{hour}")
+    day_type=c2.selectbox("Day type", day_type_keys, index=default_day_idx, key=f"daytype_{hour}")
+    holiday, workingday=day_types[day_type]
+    weathersit=c3.selectbox("Weather", [1, 2, 3, 4], index=defaults["weathersit"]-1,
+                            format_func=lambda x:weather_map[x], key=f"weathersit_{hour}")
 
-with st.form("prediction_form"):
-    st.subheader("Date & Calendar")
-    c1, c2, c3 = st.columns(3)
-    sel_date = c1.date_input(
-        "Date",
-        value=datetime.date(2012, 12, 31),
-        min_value=datetime.date(2011, 1, 1),
-        max_value=datetime.date(2030, 12, 31),
-    )
-    hr = c2.slider("Hour (`hr`)", 0, 23, 22)
-    season = c3.selectbox(
-        "Season",
-        options=[1, 2, 3, 4],
-        index=0,
-        format_func=lambda v: SEASON_LABELS[v],
-    )
+    year=d.year
+    month=d.month
+    day=d.day
+    dow=d.weekday()
+    is_weekend=1 if dow>=5 else 0
+    is_peak=1 if (hour in {7, 8, 9, 17, 18, 19} and workingday==1) else 0
+    day_period=get_day_period(hour)
+    bad_weather=1 if weathersit in {3, 4} else 0
 
-    # Derived automatically from date
-    yr = 0 if sel_date.year <= 2011 else 1
-    mnth = sel_date.month
-    day = sel_date.day
-    dayofyear = sel_date.timetuple().tm_yday
-    weekday = (sel_date.weekday() + 1) % 7  # UCI dataset uses 0=Sunday .. 6=Saturday
-    st.caption(
-        f"Auto-calculated from date → `yr={yr}`, `mnth={mnth}`, `day={day}`, "
-        f"`dayofyear={dayofyear}`, `weekday={weekday}` ({WEEKDAY_NAMES[weekday]})"
-    )
+    w1, w2, w3, w4=st.columns(4)
+    temp=w1.slider("temp", 0.0, 1.0, round(defaults["temp"], 2), 0.01, key=f"temp_{hour}")
+    atemp=w2.slider("atemp", 0.0, 1.0, round(defaults["atemp"], 2), 0.01, key=f"atemp_{hour}")
+    hum=w3.slider("hum", 0.08, 1.0, round(defaults["hum"], 2), 0.01, key=f"hum_{hour}")
+    windspeed=w4.slider("windspeed", 0.0, 1.0, round(defaults["windspeed"], 2), 0.01, key=f"wind_{hour}")
 
-    c4, c5 = st.columns(2)
-    day_type = c4.selectbox(
-        "Day type (Holiday / Working day)",
-        options=list(DAY_TYPE_MAP.keys()),
-        index=0,
-    )
-    holiday, workingday = DAY_TYPE_MAP[day_type]
-    weathersit = c5.selectbox(
-        "Weather situation",
-        options=[1, 2, 3, 4],
-        index=0,
-        format_func=lambda v: WEATHER_LABELS[v],
-    )
+    st.subheader(f"Typical Counts for Hour {hour}:00")
+    l1, l2, l3, l4=st.columns(4)
+    lag_1=l1.number_input("lag_1 (1h ago)", min_value=0.0, value=round(defaults["lag_1"], 1), step=1.0, key=f"lag1_{hour}")
+    lag_24=l2.number_input("lag_24 (1d ago)", min_value=0.0, value=round(defaults["lag_24"], 1), step=1.0, key=f"lag24_{hour}")
+    lag_168=l3.number_input("lag_168 (1w ago)", min_value=0.0, value=round(defaults["lag_168"], 1), step=1.0, key=f"lag168_{hour}")
+    trend_1h=l4.number_input("trend_1h", value=round(defaults["trend_1h"], 1), step=1.0, key=f"trend_{hour}")
 
-    st.subheader("Weather (Normalized 0–1)")
-    w1, w2, w3, w4 = st.columns(4)
-    temp = w1.slider("`temp`", 0.0, 1.0, 0.26, 0.01)
-    atemp = w2.slider("`atemp`", 0.0, 1.0, 0.2727, 0.01)
-    hum = w3.slider("`hum`", 0.0, 1.0, 0.56, 0.01)
-    windspeed = w4.slider("`windspeed`", 0.0, 1.0, 0.1343, 0.01)
+    r1, r2, r3, r4=st.columns(4)
+    roll_mean_3=r1.number_input("roll_mean_3", min_value=0.0, value=round(defaults["roll_mean_3"], 1), step=1.0, key=f"rm3_{hour}")
+    roll_mean_24=r2.number_input("roll_mean_24", min_value=0.0, value=round(defaults["roll_mean_24"], 1), step=1.0, key=f"rm24_{hour}")
+    roll_mean_168=r3.number_input("roll_mean_168", min_value=0.0, value=round(defaults["roll_mean_168"], 1), step=1.0, key=f"rm168_{hour}")
+    roll_std_24=r4.number_input("roll_std_24", min_value=0.0, value=round(defaults["roll_std_24"], 1), step=1.0, key=f"rs24_{hour}")
 
-    lag_values = {}
-    st.subheader("Lag Counts (`cnt`)")
-    l_cols = st.columns(min(3, len(lag_cols)))
-    for idx, col_name in enumerate(lag_cols):
-        lag_values[col_name] = l_cols[idx % len(l_cols)].number_input(
-            col_name,
-            min_value=0.0,
-            value=float(DEFAULT_LAG_VALUES.get(col_name, 0.0)),
-            step=1.0,
-        )
-
-    roll_values = {}
-    if "cnt_roll_mean_24" in feature_cols or "cnt_roll_mean_168" in feature_cols:
-        st.subheader("Rolling Averages")
-        r1, r2 = st.columns(2)
-        if "cnt_roll_mean_24" in feature_cols:
-            roll_values["cnt_roll_mean_24"] = r1.number_input(
-                "`cnt_roll_mean_24`", min_value=0.0, value=112.67, step=1.0
-            )
-        if "cnt_roll_mean_168" in feature_cols:
-            roll_values["cnt_roll_mean_168"] = r2.number_input(
-                "`cnt_roll_mean_168`", min_value=0.0, value=74.19, step=1.0
-            )
-
-    extra_values = {}
-    if extra_cols:
-        st.subheader("Additional Model Features")
-        e_cols = st.columns(min(3, len(extra_cols)))
-        for idx, col_name in enumerate(extra_cols):
-            extra_values[col_name] = e_cols[idx % len(e_cols)].number_input(
-                col_name, value=0.0, step=1.0
-            )
-
-    submitted = st.form_submit_button("Predict cnt", type="primary", width="stretch")
+    submitted=st.form_submit_button("Predict", type="primary", use_container_width=True)
 
 if submitted:
-    row = {
-        "season": season,
-        "yr": yr,
-        "mnth": mnth,
-        "hr": hr,
-        "holiday": holiday,
-        "weekday": weekday,
-        "workingday": workingday,
-        "weathersit": weathersit,
-        "temp": temp,
-        "atemp": atemp,
-        "hum": hum,
-        "windspeed": windspeed,
-        "day": day,
-        "dayofyear": dayofyear,
-        **lag_values,
-        **roll_values,
-        **extra_values,
+    row={
+        "season":season,
+        "holiday":holiday,
+        "workingday":workingday,
+        "weathersit":weathersit,
+        "temp":temp,
+        "atemp":atemp,
+        "hum":hum,
+        "windspeed":windspeed,
+        "hum_was_missing":0,
+        "year":year,
+        "month":month,
+        "day":day,
+        "hour":hour,
+        "day_of_week":dow,
+        "is_weekend":is_weekend,
+        "is_peak_hour":is_peak,
+        "day_period":day_period,
+        "hour_sin":float(np.sin(2*np.pi*hour/24)),
+        "hour_cos":float(np.cos(2*np.pi*hour/24)),
+        "month_sin":float(np.sin(2*np.pi*(month-1)/12)),
+        "month_cos":float(np.cos(2*np.pi*(month-1)/12)),
+        "dow_sin":float(np.sin(2*np.pi*dow/7)),
+        "dow_cos":float(np.cos(2*np.pi*dow/7)),
+        "is_bad_weather":bad_weather,
+        "lag_1":lag_1,
+        "lag_24":lag_24,
+        "lag_168":lag_168,
+        "roll_mean_3":roll_mean_3,
+        "roll_mean_24":roll_mean_24,
+        "roll_mean_168":roll_mean_168,
+        "roll_std_24":roll_std_24,
+        "trend_1h":trend_1h
     }
-    if "cnt_lag_-1" in feature_cols:
-        st.error("Re-save `model.pkl` with `cnt_lag_1` instead of `cnt_lag_-1` before predicting.")
+
+    missing=[c for c in model_cols if c not in row]
+    if missing:
+        st.error(f"Model is missing features: {', '.join(missing)}")
         st.stop()
 
-    input_df = pd.DataFrame([[row[c] for c in feature_cols]], columns=feature_cols)
-    pred = float(np.clip(model.predict(input_df)[0], 0, None))
+    inp=pd.DataFrame([[row[c] for c in model_cols]], columns=model_cols)
+    pred=float(np.clip(model.predict(inp)[0], 0, None))
 
-    st.divider()
-    m1, m2 = st.columns(2)
-    m1.metric("Predicted `cnt` (rounded)", f"{pred:.0f}")
-    m2.metric("Exact model output", f"{pred:.2f}")
+    st.metric("Predicted cnt", f"{round(pred)}")
+    st.caption(f"Exact: {pred:.2f}")
 
-    with st.expander("View feature row sent to model"):
-        st.dataframe(input_df, width="stretch", hide_index=True)
+    with st.expander("Input row"):
+        st.dataframe(inp, hide_index=True, use_container_width=True)
